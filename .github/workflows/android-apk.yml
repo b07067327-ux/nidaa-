@@ -1,0 +1,78 @@
+name: بناء تطبيق أندرويد
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: فك الضغط وبناء الموقع
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          set -e
+          ZIP=$(ls *.zip 2>/dev/null | head -1)
+          if [ -z "$ZIP" ]; then echo "لم أجد ملف zip في المستودع"; exit 1; fi
+          mkdir _src
+          unzip -q "$ZIP" -d _src
+          PKG=$(find _src -maxdepth 3 -name package.json | head -1)
+          if [ -z "$PKG" ]; then echo "لا يوجد package.json داخل الملف المضغوط"; exit 1; fi
+          PROJ=$(dirname "$PKG")
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$(node -p "require('./$PROJ/package.json').version")" >> "$GITHUB_ENV"
+          cd "$PROJ"
+          if [ -z "$VITE_SUPABASE_URL" ]; then echo "تنبيه: لم تُضبط مفاتيح Supabase"; fi
+          npm install
+          npm run build
+
+      - name: إنشاء مشروع أندرويد
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -e
+          npx cap add android
+          python3 scripts/patch-manifest.py android/app/src/main/AndroidManifest.xml
+          cp -r android-res/drawable-* android/app/src/main/res/
+          npx capacitor-assets generate --android
+          npx cap sync android
+          mkdir -p ~/.android
+          cp android-res/debug.keystore ~/.android/debug.keystore
+
+      - name: بناء ملف APK
+        working-directory: ${{ env.PROJ }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: رفع ملف APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nidaa-apk
+          path: ${{ env.PROJ }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: نشر النسخة في Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cp "${{ env.PROJ }}/android/app/build/outputs/apk/debug/app-debug.apk" nidaa.apk
+          gh release create "v${{ env.APP_VERSION }}-build${{ github.run_number }}" nidaa.apk \
+            --title "نِداء ${{ env.APP_VERSION }}" \
+            --notes "نسخة ${{ env.APP_VERSION }}" \
+            --latest
